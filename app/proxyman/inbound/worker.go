@@ -3,6 +3,7 @@ package inbound
 import (
 	"context"
 	gonet "net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,7 +47,8 @@ type tcpWorker struct {
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 
-	hub internet.Listener
+	// hub internet.Listener
+	hubs []internet.Listener
 
 	ctx context.Context
 }
@@ -86,9 +88,9 @@ func (w *tcpWorker) callback(conn stat.Connection) {
 					isLoopBack = true
 				}
 			} else {
-				if w.hub.Addr().String() == dest.NetAddr() {
-					isLoopBack = true
-				}
+				// if w.hub.Addr().String() == dest.NetAddr() {
+				// 	isLoopBack = true
+				// }
 			}
 			if isLoopBack {
 				cancel()
@@ -139,21 +141,65 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
 
 func (w *tcpWorker) Start() error {
 	ctx := context.Background()
-	hub, err := internet.ListenTCP(ctx, w.address, w.port, w.stream, func(conn stat.Connection) {
-		go w.callback(conn)
-	})
-	if err != nil {
-		return errors.New("failed to listen TCP on ", w.port).AtWarning().Base(err)
+	// hub, err := internet.ListenTCP(ctx, w.address, w.port, w.stream, func(conn stat.Connection) {
+	// 	go w.callback(conn)
+	// })
+	// if err != nil {
+	// 	return errors.New("failed to listen TCP on ", w.port).AtWarning().Base(err)
+	// }
+	// w.hub = hub
+	if w.address.String() == "0.0.0.1" {
+		hubs := []internet.Listener{}
+		ips := GetIPv4All("") // get all ipv4 address
+		if len(ips) == 0 {
+			return errors.New("no available ip address")
+		}
+		defer func() {
+			// if failed to listen on all ips, close all hubs
+			if len(hubs) != len(ips) {
+				for _, hub := range hubs {
+					common.Close(hub)
+				}
+			}
+		}()
+		for _, ip := range ips {
+			hub, err := internet.ListenTCP(ctx, net.ParseAddress(ip), w.port, w.stream, func(conn stat.Connection) {
+				go w.callback(conn)
+			})
+			if err != nil {
+				return errors.New("failed to listen TCP on ", ip, w.port).AtWarning().Base(err)
+			}
+			hubs = append(hubs, hub)
+		}
+		w.hubs = hubs
+		// log.Println("[tcp-worker] listen port ", w.port, " on ips: ", ips)
+	} else {
+		hub, err := internet.ListenTCP(ctx, w.address, w.port, w.stream, func(conn stat.Connection) {
+			go w.callback(conn)
+		})
+		if err != nil {
+			return errors.New("failed to listen TCP on ", w.port).AtWarning().Base(err)
+		}
+		w.hubs = []internet.Listener{hub}
 	}
-	w.hub = hub
 	return nil
 }
 
 func (w *tcpWorker) Close() error {
 	var errs []interface{}
-	if w.hub != nil {
-		if err := common.Close(w.hub); err != nil {
-			errs = append(errs, err)
+	// if w.hub != nil {
+	// 	if err := common.Close(w.hub); err != nil {
+	// 		errs = append(errs, err)
+	// 	}
+	// 	if err := common.Close(w.proxy); err != nil {
+	// 		errs = append(errs, err)
+	// 	}
+	// }
+	if len(w.hubs) > 0 {
+		for _, hub := range w.hubs {
+			if err := common.Close(hub); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		if err := common.Close(w.proxy); err != nil {
 			errs = append(errs, err)
@@ -577,4 +623,44 @@ func IsLocal(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+func GetIPv4All(name string) []string {
+	ips := []string{}
+	if name == "" {
+		// 获取第一个非回环网卡
+		ifs, err := gonet.Interfaces()
+		if err != nil {
+			return ips
+		}
+		for _, if0 := range ifs {
+			if if0.Flags&gonet.FlagLoopback == 0 && //
+				if0.Flags&gonet.FlagUp != 0 && //
+				!strings.HasPrefix(if0.Name, "tunl") {
+				name = if0.Name
+				break
+			}
+		}
+	}
+	iface, err := gonet.InterfaceByName(name)
+	if err != nil {
+		return ips // 网卡不存在时返回空列表
+	}
+
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return ips // 获取地址失败时返回空列表
+	}
+	for _, addr := range addrs {
+		// 将地址转换为IPNet类型（标准库通用类型）
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok {
+			continue // 跳过非IP地址（如MAC地址）
+		}
+		// 条件：1.是IPv4地址（To4() != nil）；2.非回环地址（IsLoopback() == false）
+		if ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback() {
+			ips = append(ips, ipNet.IP.String())
+		}
+	}
+	return ips
 }
